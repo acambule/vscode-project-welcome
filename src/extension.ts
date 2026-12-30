@@ -13,6 +13,7 @@ type WebviewRequest =
   | { type: "renameGroup"; groupId: string }
   | { type: "deleteGroup"; groupId: string }
   | { type: "updateGroups"; groups: ProjectGroup[] }
+  | { type: "setGroupCollapsed"; groupId: string; collapsed: boolean }
   | { type: "editProject"; id: string }
   | { type: "deleteProject"; id: string }
   | { type: "openProject"; id: string }
@@ -56,6 +57,7 @@ interface ExtensionUiMeta {
 
 const startPageViewType = "projectWelcome.startPage";
 const startPageOpenStateKey = "projectWelcome.startPageOpen";
+const collapsedGroupsStateKey = "projectWelcome.collapsedGroups";
 
 function logProjectWelcome(message: string, details?: Record<string, unknown>): void {
   if (details) {
@@ -130,6 +132,9 @@ class ProjectsWelcomeViewProvider implements vscode.WebviewViewProvider {
       case "deleteGroup":
         await deleteGroup(this.store, message.groupId);
         await this.postProjects();
+        break;
+      case "setGroupCollapsed":
+        await setGroupCollapsed(this.context, message.groupId, message.collapsed);
         break;
       case "updateGroups":
         await this.store.saveGroups(message.groups);
@@ -359,6 +364,18 @@ class ProjectsWelcomeViewProvider implements vscode.WebviewViewProvider {
       border-color: color-mix(in srgb, var(--danger) 40%, transparent);
     }
 
+    button.collapseToggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: var(--fg);
+      font-weight: 700;
+      text-align: left;
+    }
+
     @media (max-width: 640px) {
       .row {
         flex-direction: column;
@@ -396,6 +413,8 @@ class ProjectsWelcomeViewProvider implements vscode.WebviewViewProvider {
     const list = document.getElementById("projectList");
     const storagePath = document.getElementById("storagePath");
     const shortcutInfo = document.getElementById("shortcutInfo");
+    let currentGroups = [];
+    let collapsedGroupIds = new Set();
 
     document.getElementById("openStartPage").addEventListener("click", () => {
       vscode.postMessage({ type: "openStartPage" });
@@ -421,7 +440,9 @@ class ProjectsWelcomeViewProvider implements vscode.WebviewViewProvider {
 
       storagePath.textContent = "Dauerhafter Speicherort: " + message.payload.storagePath;
       shortcutInfo.innerHTML = "<strong>Shortcut:</strong> " + escapeHtml(message.payload.shortcutLabel);
-      renderProjects(message.payload.groups || []);
+      currentGroups = message.payload.groups || [];
+      collapsedGroupIds = new Set(message.payload.collapsedGroupIds || []);
+      renderProjects(currentGroups);
     });
 
     function escapeHtml(value) {
@@ -452,9 +473,28 @@ class ProjectsWelcomeViewProvider implements vscode.WebviewViewProvider {
         const title = document.createElement("div");
         title.className = "meta";
 
-        const label = document.createElement("strong");
-        label.textContent = group.name;
-        title.appendChild(label);
+        const collapsed = collapsedGroupIds.has(group.id);
+        const toggle = document.createElement("button");
+        toggle.className = "collapseToggle";
+        toggle.setAttribute("aria-expanded", String(!collapsed));
+        toggle.title = collapsed ? "Gruppe ausklappen" : "Gruppe einklappen";
+        const chevron = document.createElement("span");
+        chevron.className = "codicon codicon-chevron-" + (collapsed ? "right" : "down");
+        chevron.setAttribute("aria-hidden", "true");
+        const label = document.createElement("span");
+        label.textContent = collapsed ? group.name + " (" + group.projects.length + ")" : group.name;
+        toggle.appendChild(chevron);
+        toggle.appendChild(label);
+        toggle.addEventListener("click", () => {
+          if (collapsed) {
+            collapsedGroupIds.delete(group.id);
+          } else {
+            collapsedGroupIds.add(group.id);
+          }
+          renderProjects(currentGroups);
+          vscode.postMessage({ type: "setGroupCollapsed", groupId: group.id, collapsed: !collapsed });
+        });
+        title.appendChild(toggle);
 
         const createProjectButton = document.createElement("button");
         createProjectButton.className = "icon secondary";
@@ -466,6 +506,11 @@ class ProjectsWelcomeViewProvider implements vscode.WebviewViewProvider {
         header.appendChild(title);
         header.appendChild(createProjectButton);
         card.appendChild(header);
+
+        if (collapsed) {
+          list.appendChild(card);
+          continue;
+        }
 
         if (!group.projects.length) {
           const emptyGroup = document.createElement("div");
@@ -597,6 +642,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
 export function deactivate(): void {
   // No cleanup required yet.
+}
+
+function getCollapsedGroupIds(context: vscode.ExtensionContext): string[] {
+  return context.globalState.get<string[]>(collapsedGroupsStateKey, []);
+}
+
+async function setGroupCollapsed(context: vscode.ExtensionContext, groupId: string, collapsed: boolean): Promise<void> {
+  const others = getCollapsedGroupIds(context).filter((id) => id !== groupId);
+  await context.globalState.update(collapsedGroupsStateKey, collapsed ? [...others, groupId] : others);
 }
 
 async function findProject(
@@ -1096,6 +1150,9 @@ async function handleSharedMessage(
       await deleteGroup(store, message.groupId);
       await postProjectsToPanel(panel, context, store);
       break;
+    case "setGroupCollapsed":
+      await setGroupCollapsed(context, message.groupId, message.collapsed);
+      break;
     case "updateGroups":
       await store.saveGroups(message.groups);
       await postProjectsToPanel(panel, context, store);
@@ -1166,6 +1223,7 @@ async function postProjectsToWebview(
     type: "projectsData",
     payload: {
       groups,
+      collapsedGroupIds: getCollapsedGroupIds(context),
       storagePath: store.projectsFilePath,
       openOnStartup: getOpenOnStartupSetting(),
       layout: getWelcomeLayoutSetting(),
@@ -1504,6 +1562,20 @@ function getStartPageHtml(webview: vscode.Webview, extensionUri: vscode.Uri): st
       margin: 0;
       font-size: 18px;
       font-weight: 600;
+    }
+
+    button.collapseToggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
     }
 
     .groupProjects {
@@ -1970,6 +2042,7 @@ function getStartPageHtml(webview: vscode.Webview, extensionUri: vscode.Uri): st
     const createGroupSecondaryButton = document.getElementById("createGroupSecondary");
     const footerVersion = document.getElementById("footerVersion");
     let currentGroups = [];
+    let collapsedGroupIds = new Set();
     let activeDrag = null;
     let hasRenderedProjects = false;
 
@@ -2000,6 +2073,7 @@ function getStartPageHtml(webview: vscode.Webview, extensionUri: vscode.Uri): st
         footerVersion.innerHTML = "<strong>Version:</strong> " + escapeHtml(message.payload.extensionVersion);
         applyLayout(layoutSelect.value);
         currentGroups = cloneGroups(message.payload.groups || []);
+        collapsedGroupIds = new Set(message.payload.collapsedGroupIds || []);
         renderProjects(currentGroups);
         hasRenderedProjects = true;
         return;
@@ -2049,8 +2123,10 @@ function getStartPageHtml(webview: vscode.Webview, extensionUri: vscode.Uri): st
         const card = document.createElement("section");
         card.className = "groupCard";
         card.dataset.groupId = group.id;
+        const collapsed = collapsedGroupIds.has(group.id);
         card.addEventListener("dragover", (event) => {
-          if (activeDrag?.kind !== "group" || activeDrag.groupId === group.id) {
+          const acceptsProject = collapsed && activeDrag?.kind === "project";
+          if (!acceptsProject && (activeDrag?.kind !== "group" || activeDrag.groupId === group.id)) {
             return;
           }
           event.preventDefault();
@@ -2060,6 +2136,13 @@ function getStartPageHtml(webview: vscode.Webview, extensionUri: vscode.Uri): st
           card.classList.remove("drag-over");
         });
         card.addEventListener("drop", (event) => {
+          if (collapsed && activeDrag?.kind === "project") {
+            event.preventDefault();
+            event.stopPropagation();
+            currentGroups = moveProject(currentGroups, activeDrag.projectId, group.id);
+            persistGroupState();
+            return;
+          }
           if (activeDrag?.kind !== "group" || activeDrag.groupId === group.id) {
             return;
           }
@@ -2074,7 +2157,27 @@ function getStartPageHtml(webview: vscode.Webview, extensionUri: vscode.Uri): st
 
         const title = document.createElement("h4");
         title.className = "groupTitle";
-        title.textContent = group.name;
+        const toggle = document.createElement("button");
+        toggle.className = "collapseToggle";
+        toggle.setAttribute("aria-expanded", String(!collapsed));
+        toggle.title = collapsed ? "Gruppe ausklappen" : "Gruppe einklappen";
+        const chevron = document.createElement("span");
+        chevron.className = "codicon codicon-chevron-" + (collapsed ? "right" : "down");
+        chevron.setAttribute("aria-hidden", "true");
+        const label = document.createElement("span");
+        label.textContent = collapsed ? group.name + " (" + group.projects.length + ")" : group.name;
+        toggle.appendChild(chevron);
+        toggle.appendChild(label);
+        toggle.addEventListener("click", () => {
+          if (collapsed) {
+            collapsedGroupIds.delete(group.id);
+          } else {
+            collapsedGroupIds.add(group.id);
+          }
+          renderProjects(currentGroups);
+          vscode.postMessage({ type: "setGroupCollapsed", groupId: group.id, collapsed: !collapsed });
+        });
+        title.appendChild(toggle);
 
         const createProjectButton = document.createElement("button");
         createProjectButton.className = "secondary";
@@ -2233,7 +2336,9 @@ function getStartPageHtml(webview: vscode.Webview, extensionUri: vscode.Uri): st
           projects.appendChild(shell);
         }
 
-        card.appendChild(projects);
+        if (!collapsed) {
+          card.appendChild(projects);
+        }
         shell.appendChild(dragHandle);
         shell.appendChild(card);
         list.appendChild(shell);
